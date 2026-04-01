@@ -1,14 +1,3 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct RateLimitResult {
-    pub allowed: bool,
-    pub remaining: u64,
-    pub limit: u64,
-    pub reset_at: u64,
-    pub retry_after: u64,
-}
-
 #[derive(Debug, Clone)]
 pub struct TokenBucketConfig {
     pub max_tokens: u64,
@@ -16,14 +5,11 @@ pub struct TokenBucketConfig {
 }
 
 impl TokenBucketConfig {
-    /// TTL for Redis keys: enough time for a full refill plus a buffer.
     pub fn key_ttl_seconds(&self) -> u64 {
         self.max_tokens.div_ceil(self.refill_rate) + 10
     }
 }
 
-/// Atomic Lua script that runs the entire check-and-update in a single Redis
-/// call, so concurrent requests against the same bucket never race.
 pub const LUA_SCRIPT: &str = r#"
 local key = KEYS[1]
 local max_tokens = tonumber(ARGV[1])
@@ -65,20 +51,3 @@ end
 
 return {allowed, tokens, max_tokens, math.floor(reset_at), retry_after}
 "#;
-
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_millis() as u64
-}
-
-pub fn parse_script_result(values: Vec<u64>) -> RateLimitResult {
-    RateLimitResult {
-        allowed: values[0] == 1,
-        remaining: values[1],
-        limit: values[2],
-        reset_at: values[3],
-        retry_after: values[4],
-    }
-}

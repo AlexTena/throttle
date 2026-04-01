@@ -11,10 +11,10 @@ use axum::{Json, Router, extract::State, middleware::from_fn_with_state, routing
 use serde_json::{Value, json};
 use tower_http::trace::TraceLayer;
 
-use crate::config::Config;
-use crate::limiter::TokenBucketConfig;
+use crate::config::{Algorithm, Config};
+use crate::limiter::{SlidingWindowConfig, TokenBucketConfig};
 use crate::middleware::rate_limit_middleware;
-use crate::store::RedisStore;
+use crate::store::{RateLimiter, RedisStore};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -25,11 +25,17 @@ pub struct AppState {
 
 /// Build the full router, ready to serve.
 pub async fn build_app(config: Config) -> anyhow::Result<(Router, SocketAddr)> {
-    let bucket_config = TokenBucketConfig {
-        max_tokens: config.bucket_max_tokens,
-        refill_rate: config.bucket_refill_rate,
+    let limiter = match config.algorithm {
+        Algorithm::TokenBucket => RateLimiter::TokenBucket(TokenBucketConfig {
+            max_tokens: config.bucket_max_tokens,
+            refill_rate: config.bucket_refill_rate,
+        }),
+        Algorithm::SlidingWindow => RateLimiter::SlidingWindow(SlidingWindowConfig {
+            max_requests: config.bucket_max_tokens,
+            window_size_ms: config.window_size_secs * 1000,
+        }),
     };
-    let store = RedisStore::new(&config.redis_url, bucket_config).await?;
+    let store = RedisStore::new(&config.redis_url, limiter).await?;
 
     let state = AppState {
         store: store.clone(),
@@ -61,8 +67,10 @@ async fn status(State(state): State<AppState>) -> Json<Value> {
     let uptime_secs = state.started_at.elapsed().as_secs();
 
     Json(json!({
+        "algorithm": state.config.algorithm,
         "max_tokens": state.config.bucket_max_tokens,
         "refill_rate": state.config.bucket_refill_rate,
+        "window_size_secs": state.config.window_size_secs,
         "redis_connected": redis_ok,
         "uptime_seconds": uptime_secs,
     }))

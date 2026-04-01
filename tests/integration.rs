@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use reqwest::Client;
 use tokio::net::TcpListener;
 
-use throttle::config::Config;
+use throttle::config::{Algorithm, Config};
 
 const MAX_TOKENS: u64 = 5;
 const REFILL_RATE: u64 = 2;
@@ -13,13 +13,30 @@ fn test_config() -> Config {
         redis_url: "redis://127.0.0.1:6379".to_string(),
         host: "127.0.0.1".to_string(),
         port: 0,
+        algorithm: Algorithm::TokenBucket,
         bucket_max_tokens: MAX_TOKENS,
         bucket_refill_rate: REFILL_RATE,
+        window_size_secs: 1,
+    }
+}
+
+fn sliding_window_config() -> Config {
+    Config {
+        redis_url: "redis://127.0.0.1:6379".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        algorithm: Algorithm::SlidingWindow,
+        bucket_max_tokens: MAX_TOKENS,
+        bucket_refill_rate: REFILL_RATE,
+        window_size_secs: 1,
     }
 }
 
 async fn spawn_server() -> String {
-    let config = test_config();
+    spawn_server_with(test_config()).await
+}
+
+async fn spawn_server_with(config: Config) -> String {
     let (app, _) = throttle::build_app(config)
         .await
         .expect("failed to build app");
@@ -200,6 +217,117 @@ async fn test_separate_buckets_per_client() {
     let res = client
         .get(format!("{base}/api/resource"))
         .header("X-Forwarded-For", "2.2.2.2")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(res.status().as_u16(), 200);
+}
+
+// --- Sliding Window Counter tests ---
+
+#[tokio::test]
+async fn test_sw_allows_requests_within_limit() {
+    flush_redis().await;
+    let base = spawn_server_with(sliding_window_config()).await;
+    let client = Client::new();
+
+    for i in 0..MAX_TOKENS {
+        let res = client
+            .get(format!("{base}/api/resource"))
+            .send()
+            .await
+            .expect("request failed");
+        assert_eq!(res.status().as_u16(), 200, "request {i} should be allowed");
+    }
+}
+
+#[tokio::test]
+async fn test_sw_denies_requests_over_limit() {
+    flush_redis().await;
+    let base = spawn_server_with(sliding_window_config()).await;
+    let client = Client::new();
+
+    for _ in 0..MAX_TOKENS {
+        client
+            .get(format!("{base}/api/resource"))
+            .send()
+            .await
+            .expect("request failed");
+    }
+
+    let res = client
+        .get(format!("{base}/api/resource"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(res.status().as_u16(), 429);
+
+    let body: serde_json::Value = res.json().await.expect("json parse");
+    assert_eq!(body["error"], "rate_limit_exceeded");
+}
+
+#[tokio::test]
+async fn test_sw_window_rolls_over() {
+    flush_redis().await;
+    let base = spawn_server_with(sliding_window_config()).await;
+    let client = Client::new();
+
+    for _ in 0..MAX_TOKENS {
+        client
+            .get(format!("{base}/api/resource"))
+            .send()
+            .await
+            .expect("request failed");
+    }
+
+    let res = client
+        .get(format!("{base}/api/resource"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(res.status().as_u16(), 429);
+
+    // Wait for the window to roll over fully (previous window weight → 0)
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+
+    let res = client
+        .get(format!("{base}/api/resource"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(
+        res.status().as_u16(),
+        200,
+        "should succeed after window expires"
+    );
+}
+
+#[tokio::test]
+async fn test_sw_separate_clients() {
+    flush_redis().await;
+    let base = spawn_server_with(sliding_window_config()).await;
+    let client = Client::new();
+
+    for _ in 0..MAX_TOKENS {
+        client
+            .get(format!("{base}/api/resource"))
+            .header("X-Forwarded-For", "3.3.3.3")
+            .send()
+            .await
+            .expect("request failed");
+    }
+
+    let res = client
+        .get(format!("{base}/api/resource"))
+        .header("X-Forwarded-For", "3.3.3.3")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(res.status().as_u16(), 429);
+
+    let res = client
+        .get(format!("{base}/api/resource"))
+        .header("X-Forwarded-For", "4.4.4.4")
         .send()
         .await
         .expect("request failed");

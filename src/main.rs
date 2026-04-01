@@ -15,8 +15,10 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         host = %config.host,
         port = %config.port,
+        algorithm = ?config.algorithm,
         max_tokens = config.bucket_max_tokens,
         refill_rate = config.bucket_refill_rate,
+        window_size_secs = config.window_size_secs,
         "Starting server"
     );
 
